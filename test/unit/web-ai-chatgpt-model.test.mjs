@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { JSDOM } from 'jsdom';
 
 const modelSrc = readFileSync(join(process.cwd(), 'web-ai', 'chatgpt-model.mjs'), 'utf8');
 
@@ -206,7 +207,30 @@ describe('web-ai ChatGPT model selector policy', () => {
         }
     });
 
-    it('does not accept a one-label unrelated menu as the family portal', async () => {
+    it('selects a family when the portal no longer lists o3', async () => {
+        const { selectChatGptModel } = await import('../../web-ai/chatgpt-model.mjs');
+        const page = createFakeModelPage({ powerPickerShell: true, missingFamily: 'o3' });
+
+        await expect(selectChatGptModel(page, undefined, { family: 'gpt-5.6-sol' })).resolves.toMatchObject({
+            modelSelection: { familyLabel: 'GPT-5.6 Sol', verified: true },
+        });
+        expect(page.__state.currentFamily).toBe('gpt-5.6-sol');
+    });
+
+    it('does not verify a hidden checked family alongside two visible families', async () => {
+        const { selectChatGptModel } = await import('../../web-ai/chatgpt-model.mjs');
+        const page = createFakeModelPage({ powerPickerShell: true, family: 'o3', hiddenFamilyRows: ['o3'] });
+
+        await expect(selectChatGptModel(page, undefined, { family: 'o3' }))
+            .rejects.toMatchObject({ errorCode: 'provider.model-mismatch' });
+    });
+
+    it.each([
+        ['one label', ['o3']],
+        ['duplicate labels', ['o3', 'o3']],
+        ['a partial match', ['o3', 'GPT-5.5 preview']],
+        ['two labels in one row', ['o3\nGPT-5.5']],
+    ])('does not accept an unrelated menu with %s as the family portal', async (_, texts) => {
         const { selectChatGptModel } = await import('../../web-ai/chatgpt-model.mjs');
         const clock = useAdvancingClock();
         try {
@@ -216,7 +240,7 @@ describe('web-ai ChatGPT model selector policy', () => {
                 initialSelectedEffort: 'xhigh',
                 powerPickerShell: true,
                 familyPortalAvailable: false,
-                unrelatedFamilyMenuTexts: ['o3'],
+                unrelatedFamilyMenuTexts: texts,
                 advanceClock: clock.advance,
             });
 
@@ -955,7 +979,7 @@ describe('capability probe family contract (#87)', () => {
         // Label equality alone would report `ok` for a hidden row, recreating
         // the false success this contract exists to remove.
         const { chatGptModelCapabilityProbe } = await import('../../web-ai/chatgpt-model.mjs');
-        const page = createFakeModelPage({ simplifiedIntelligenceMenu: true, hiddenFamilyRows: true });
+        const page = createFakeModelPage({ simplifiedIntelligenceMenu: true, hiddenFamilyRows: ['gpt-5.6-sol'] });
 
         await expect(chatGptModelCapabilityProbe(page, 'thinking', { family: 'gpt-5.6-sol' }))
             .resolves.toMatchObject({ state: 'fail' });
@@ -1043,7 +1067,8 @@ function createFakeModelPage({
     simplifiedIntelligenceMenu = false,
     powerPickerShell = false,
     advanceClock = null,
-    hiddenFamilyRows = false,
+    hiddenFamilyRows = [],
+    missingFamily = null,
     powerSelectionNoop = false,
     familyPortalAvailable = true,
     unrelatedCheckedPowerText = null,
@@ -1150,13 +1175,14 @@ function createFakeModelPage({
         'gpt-5.5': 'GPT-5.5',
         o3: 'o3',
     } : legacyFamilyLabels;
-    const familyRows = Object.entries(familyLabels).map(([key, text]) => createElement({
+    const availableFamilies = Object.entries(familyLabels).filter(([key]) => key !== missingFamily);
+    const familyRows = availableFamilies.map(([key, text]) => createElement({
         text,
         get checked() { return state.currentFamily === key; },
         onClick: () => { state.currentFamily = key; },
         // A row can be present in the DOM yet not selectable. Probes that only
         // match the label would report success for exactly this shape.
-        visible: !hiddenFamilyRows,
+        visible: !hiddenFamilyRows.includes(key),
     }));
     const unrelatedCheckedPowerRow = unrelatedCheckedPowerText
         ? createElement({ text: unrelatedCheckedPowerText, checked: true })
@@ -1364,22 +1390,25 @@ function createFakeModelPage({
         return createElement({
             text: () => `Power\n${familyTrigger.text}\n${shellEffortTrigger.text}`,
             selectChildren: selector => {
-            if (selector.includes('[role="menuitem"][aria-label="Power"]')) {
-                return [createElement({
-                    text: 'Power',
-                    // Live, the keyboard target is the Power menuitem (it carries
-                    // aria-keyshortcuts="ArrowLeft ArrowRight"), not the slider role.
-                    onFocus: () => { state.sliderFocused = true; },
-                    onClick: () => { state.sliderFocused = true; },
-                })];
-            }
-            if (selector === '[role="menuitem"][data-has-submenu]') {
-                return [familyTrigger, shellEffortTrigger];
-            }
-            if (selector === '[role="menuitemradio"], [role="menuitem"]') {
-                return [familyTrigger, shellEffortTrigger];
-            }
-            if (selector === '[role="menuitemradio"]') return [];
+                if (selector.includes('[role="menuitem"][aria-label="Power"]')) {
+                    return [createElement({
+                        text: 'Power',
+                        onFocus: () => { state.sliderFocused = true; },
+                        onClick: () => { state.sliderFocused = true; },
+                    })];
+                }
+                if (powerSliderStops && selector === '[role="slider"]') {
+                    return [createElement({
+                        attributes: { 'aria-valuenow': () => String(state.sliderIndex), 'aria-valuemin': '0', 'aria-valuemax': '4' },
+                    })];
+                }
+                if (powerSliderStops && selector === '[data-testid="composer-model-picker-slider-simple-view"]') {
+                    return [createElement({ text: powerSliderSimpleText })];
+                }
+                if (selector === '[role="menuitem"][data-has-submenu]'
+                    || selector === '[role="menuitemradio"], [role="menuitem"]') {
+                    return [familyTrigger, shellEffortTrigger];
+                }
                 return [];
             },
         });
@@ -1431,6 +1460,9 @@ function createFakeModelPage({
         if (selector.includes('__composer-pill') && !selector.includes('aria-haspopup')) return roleButtonPill ? composerPills() : [];
         if (selector === 'button[aria-haspopup="menu"]') return composerPills();
         if (selector === 'button') return roleButtonPill ? [] : [dropdownButton, ...composerPills(), closedHeroPill].filter(element => element.visible && (element !== closedHeroPill || closedHeroEffortPill));
+        if (powerPickerShell && selector.includes('[role="menu"]') && selector.includes('aria-label="Power"')) {
+            return state.modelMenuOpen ? [powerShellRoot()] : [];
+        }
         if (workSliderMarkersInPowerShell && (
             selector.includes('composer-model-picker-slider-simple-view')
             || selector.includes('composer-model-picker-slider-advanced-view')
@@ -1439,35 +1471,6 @@ function createFakeModelPage({
                 text: selector.includes('simple-view') ? 'Pro, 5 of 5.' : 'Model\nGPT-5.6 Sol\nEffort\nPro',
                 visible: true,
             })];
-        }
-        // Live Power shell: the simple view carries the tier string AND owns the slider.
-        // The slider selector names the simple view too, so it must be matched FIRST or
-        // the tier text would be returned where an aria-valuenow carrier is expected.
-        if (powerSliderStops && selector.includes('[role="slider"]')) {
-            if (!state.modelMenuOpen) return [];
-            return [createElement({
-                text: '',
-                visible: true,
-                attributes: { 'aria-valuenow': () => String(state.sliderIndex), 'aria-valuemin': '0', 'aria-valuemax': '4' },
-                onFocus: () => { state.sliderFocused = true; },
-            })];
-        }
-        if (powerSliderStops && selector.includes('composer-model-picker-slider-simple-view')) {
-            if (!state.modelMenuOpen) return [];
-            return [createElement({ text: () => powerSliderSimpleText(), visible: true })];
-        }
-        // The slider driver resolves the Power control PAGE-scoped, not through the
-        // shell root, so the double must answer that selector too.
-        if (powerSliderStops && selector === '[role="menuitem"][aria-label="Power"]') {
-            if (!state.modelMenuOpen) return [];
-            return [createElement({
-                text: 'Power',
-                onFocus: () => { state.sliderFocused = true; },
-                onClick: () => { state.sliderFocused = true; },
-            })];
-        }
-        if (powerPickerShell && selector.includes('[role="menu"]') && selector.includes('aria-label="Power"')) {
-            return state.modelMenuOpen ? [powerShellRoot()] : [];
         }
         // Composer-scoped Intelligence picker content root
         if (selector.includes('composer-intelligence-picker-content')) {
@@ -1674,6 +1677,7 @@ describe('Power tier contract (260818 live repair)', () => {
         expect(effortChoiceFromPowerTierLabel(null, 3)).toBe('xhigh');
         // Disagreement must not be resolved by guessing.
         expect(effortChoiceFromPowerTierLabel('Medium, 2 of 5.', 3)).toBeNull();
+        expect(effortChoiceFromPowerTierLabel('High, performance mode', null)).toBeNull();
         // The real shell string is multi-line; the tier is on the first line.
         expect(effortChoiceFromPowerTierLabel(
             'Extra High, 4 of 5.\nUse Left and Right arrow keys to adjust power.', 3,
@@ -1727,6 +1731,106 @@ describe('Power tier contract (260818 live repair)', () => {
         // The old body ended with an unconditional `return true`; the new one ends
         // with `return false` after every rung of the ladder has been tried.
         expect(fn.slice(0, fn.indexOf('\n}'))).toContain('return false;');
+    });
+});
+
+describe('Power picker without submenu triggers', () => {
+    // Run the actual CSS selectors against the DOM. Only the focused menu's
+    // slider responds to arrow keys, even when another slider precedes it.
+    function sliderPage(html) {
+        const dom = JSDOM.fragment(html);
+        let focused;
+        const select = (root, selector) => Array.from(root.querySelectorAll(selector), node => createElement({
+            text: node.textContent,
+            attributes: { 'aria-valuenow': node.getAttribute('aria-valuenow') },
+            onFocus: () => { focused = node; },
+            selectChildren: child => select(node, child),
+        }));
+        return {
+            locator: selector => makeLocator(select(dom, selector)),
+            waitForTimeout: async () => {},
+            keyboard: {
+                press: async key => {
+                    const menu = focused?.closest('[role="menu"]');
+                    if (key === 'Escape') return (menu || dom.querySelector('[role="menu"][data-state="open"]'))?.remove();
+                    const slider = menu?.querySelector('[role="slider"]');
+                    if (!slider || slider.getAttribute('aria-disabled') === 'true') return;
+                    const index = Number(slider.getAttribute('aria-valuenow'));
+                    slider.setAttribute('aria-valuenow', String(index + (key === 'ArrowRight' ? 1 : -1)));
+                },
+            },
+        };
+    }
+
+    it.each([
+        'aria-label="Power"',
+        'aria-label="성능"',
+        'aria-label="性能"',
+        'aria-keyshortcuts="ArrowLeft ArrowRight"',
+    ])('drives the open menu slider via %s', async attributes => {
+        const { selectChatGptModel } = await import('../../web-ai/chatgpt-model.mjs');
+        const page = sliderPage(`
+            <div role="menu" data-state="open">
+                <div role="menuitem" aria-label="Volume"><div role="slider" aria-valuenow="0"></div></div>
+            </div>
+            <div role="menu" data-state="open">
+                <div role="menuitem" ${attributes}></div>
+                <div role="slider" aria-hidden="true" aria-valuenow="2"></div>
+            </div>`);
+
+        const result = await selectChatGptModel(page, 'thinking', { effort: 'xhigh' });
+        expect(result).toMatchObject({ selected: 'thinking', effort: 'xhigh', modelSelection: { verified: true } });
+        expect(result.usedFallbacks).toContain('chat-power-slider');
+    });
+
+    it.each([
+        ['en', 'Extra High, 4 of 5. Use the arrow keys to adjust power.'],
+        ['ko', '매우 높음, 5개 중 4번째. 왼쪽/오른쪽 화살표 키로 성능을 조정합니다.'],
+        ['ja', 'Extra High，５ 段階中 ４ 番目。左右の矢印キーで性能を調整します。'],
+        ['zh', '极高，5 项中的第 4 项。使用左右箭头键调整性能。'],
+    ])('reads the %s simple view without a translated control label or slider index', async (_, tier) => {
+        const { effortChoiceFromPowerTierLabel, selectChatGptModel } = await import('../../web-ai/chatgpt-model.mjs');
+        expect(effortChoiceFromPowerTierLabel(tier, null)).toBe('xhigh');
+        expect(effortChoiceFromPowerTierLabel(tier, 2)).toBeNull();
+
+        const page = sliderPage(`
+            <div role="menu" data-state="open">
+                <div data-testid="composer-model-picker-slider-simple-view">
+                    <div role="menuitem">${tier}<div role="slider"></div></div>
+                </div>
+            </div>`);
+        const result = await selectChatGptModel(page, 'thinking', { effort: 'xhigh' });
+        expect(result).toMatchObject({
+            selected: 'thinking', effort: 'xhigh', modelSelection: { tierLabel: tier, verified: true },
+        });
+        expect(result.usedFallbacks).toContain('thinking-effort-power-slider');
+    });
+
+    it('does not verify a localized tier when the slider stays on a different stop', async () => {
+        const { selectChatGptModel } = await import('../../web-ai/chatgpt-model.mjs');
+        const page = sliderPage(`
+            <div role="menu" data-state="open">
+                <div data-testid="composer-model-picker-slider-simple-view">
+                    <div role="menuitem" aria-label="성능">매우 높음, 5개 중 4번째.
+                        <div role="slider" aria-valuenow="2" aria-disabled="true"></div>
+                    </div>
+                </div>
+            </div>`);
+        await expect(selectChatGptModel(page, 'thinking', { effort: 'xhigh' })).resolves.toMatchObject({
+            effort: null, modelSelection: { verified: false },
+        });
+    });
+
+    it.each([
+        '<div role="menuitem" aria-label="Volume"><div role="slider" aria-valuenow="2"></div></div>',
+        '<div role="menuitem" aria-label="성능"></div>',
+        '<div data-testid="composer-model-picker-slider-simple-view"><div role="slider"></div></div>',
+    ])('rejects incomplete or unrelated controls in an open menu (%s)', async contents => {
+        const { selectChatGptModel } = await import('../../web-ai/chatgpt-model.mjs');
+        const page = sliderPage(`<div role="menu" data-state="open">${contents}</div>`);
+        await expect(selectChatGptModel(page, 'thinking')).resolves.toMatchObject({
+            selected: null, modelSelection: { status: 'unavailable', verified: false },
+        });
     });
 });
 
