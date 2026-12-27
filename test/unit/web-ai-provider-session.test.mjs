@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -357,6 +357,66 @@ describe('web-ai provider integration (source-string contracts)', () => {
     });
 });
 
+describe('createTab with startup blank reuse', () => {
+    beforeEach(() => {
+        // The tab manager captures BROWSER_AGENT_HOME and caches connections at import.
+        vi.resetModules();
+    });
+
+    afterEach(() => {
+        vi.unstubAllGlobals();
+        vi.doUnmock('playwright-core');
+        vi.resetModules();
+    });
+
+    it.each([
+        ['the sole startup blank', ['about:blank'], 'tab-0'],
+        ['a non-blank page', ['https://example.com/'], 'new'],
+        ['a blank alongside another session', ['about:blank', 'https://example.com/'], 'new'],
+        ['two blank pages', ['about:blank', 'about:blank'], 'new'],
+    ])('selects the right target for %s without activating it', async (_label, urls, expectedId) => {
+        const vendorUrl = 'https://chatgpt.com';
+        const targets = urls.map((url, i) => ({ id: `tab-${i}`, type: 'page', url }));
+        const goto = vi.fn();
+        const context = {
+            pages: () => targets.map(tab => ({
+                id: tab.id,
+                context: () => context,
+                url: () => tab.url,
+                title: async () => 'Tab',
+                goto: async url => { goto(tab.id, url); tab.url = url; },
+            })),
+            newCDPSession: async page => ({
+                send: async (method, params) => {
+                    if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: page.id } };
+                    if (method === 'Target.createTarget') {
+                        expect(params).toMatchObject({ url: vendorUrl, background: true });
+                        targets.push({ id: 'new', type: 'page', url: params.url });
+                        return { targetId: 'new' };
+                    }
+                    throw new Error(`Unexpected CDP command: ${method}`);
+                },
+                detach: async () => {},
+            }),
+        };
+        const browser = { contexts: () => [context], on: vi.fn(), isConnected: () => true };
+        vi.doMock('playwright-core', () => ({ chromium: { connectOverCDP: async () => browser } }));
+        vi.stubGlobal('fetch', async () => Response.json(targets));
+        const { createTab } = await import('../../skills/browser/tab-manager.mjs');
+
+        const result = await createTab(9333, vendorUrl, { activate: false, reuseBlank: true });
+        expect(result).toMatchObject({ targetId: expectedId, url: vendorUrl, activated: false });
+        if (expectedId === 'new') {
+            expect(goto).not.toHaveBeenCalled();
+            expect(targets.slice(0, -1).map(tab => tab.url)).toEqual(urls);
+        } else {
+            expect(result.reusedBlank).toBe(true);
+            expect(goto).toHaveBeenCalledWith(expectedId, vendorUrl);
+            expect(targets).toHaveLength(1);
+        }
+    });
+});
+
 describe('web-ai cli session flags', () => {
     const cliSrc = readFileSync(join(process.cwd(), 'web-ai/cli.mjs'), 'utf8');
     it('declares --session, --deadline, --navigate options', () => {
@@ -438,7 +498,6 @@ describe('web-ai cli session flags', () => {
         expect(cliSrc).toMatch(/pooled && !shouldNavigateToRequestedProviderUrl\(pooled\.url, vendorUrl\)/);
         expect(cliSrc).toMatch(/bindReusableProviderPage\(deps, port, pooled, vendorUrl\)/);
         expect(cliSrc).toMatch(/isProviderPageDriveable\(page, vendorUrl\)/);
-        expect(cliSrc).toMatch(/createTab\(port, vendorUrl, \{ activate: false, reuseBlank: false \}\)/);
         expect(cliSrc).toMatch(/prepareProviderPage: async \(\) =>/);
         expect(cliSrc).toMatch(/shouldNavigateToRequestedProviderUrl\(currentUrl, vendorUrl\)/);
         expect(cliSrc).toMatch(/page\.goto\(vendorUrl/);

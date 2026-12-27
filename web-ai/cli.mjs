@@ -494,7 +494,10 @@ export async function runWebAiCli(argv = [], deps) {
     try {
         return await runWebAiCliInner(argv, deps);
     } catch (err) {
-        const wrapped = wrapError(err);
+        const activePort = (() => {
+            try { return deps?.getPort?.(); } catch { return undefined; }
+        })();
+        const wrapped = wrapError(err, {}, { port: activePort });
         const traceDir = readFlagValue(argv, '--trace-dir');
         const command = argv[0] || 'help';
         if (traceDir && command !== 'render') {
@@ -1222,8 +1225,8 @@ async function ensureProviderTab(deps, input) {
         }
     }
 
-    // Phase 9.1 fix: create tab WITHOUT activate (avoids focus race)
-    const tab = await createTab(port, vendorUrl, { activate: false, reuseBlank: false });
+    // Reuse the sole startup blank without moving focus between sessions.
+    const tab = await createTab(port, vendorUrl, { activate: false, reuseBlank: true });
     const page = await waitForPageByTargetId(port, tab.targetId);
     return {
         ...deps,

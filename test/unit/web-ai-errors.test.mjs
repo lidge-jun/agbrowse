@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { contextError, providerError, toErrorJson, WebAiError, wrapError } from '../../web-ai/errors.mjs';
+import { isPageDeathError } from '../../web-ai/tab-recovery.mjs';
+import { createTempBrowserEnv } from '../helpers/temp-env.mjs';
 
 describe('web-ai WebAiError', () => {
     it('constructs with sane defaults when fields are missing', () => {
@@ -100,6 +104,136 @@ describe('web-ai wrapError', () => {
     it('handles non-Error throws (string, undefined) gracefully', () => {
         expect(wrapError('plain string').message).toBe('plain string');
         expect(wrapError(undefined).errorCode).toBe('internal.unhandled');
+    });
+});
+
+describe('web-ai wrapError CDP diagnostics', () => {
+    let lockPath;
+
+    beforeEach(() => {
+        const { homeDir, cleanup } = createTempBrowserEnv('agbrowse-cdp-');
+        lockPath = join(homeDir, 'profile.lock');
+        vi.stubEnv('BROWSER_AGENT_HOME', homeDir);
+        vi.stubEnv('CDP_PORT', '9333');
+        return () => {
+            vi.unstubAllEnvs();
+            cleanup();
+        };
+    });
+
+    it('advises waiting when a fetch fails with a live profile owner', () => {
+        writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'private' }));
+        const cause = new TypeError('fetch failed');
+        const wrapped = wrapError(cause);
+        expect(wrapped.cause).toBe(cause);
+        expect(wrapped.toJSON()).toMatchObject({
+            errorCode: 'cdp.unreachable',
+            stage: 'connect',
+            mutationAllowed: false,
+            retryHint: 'wait-or-retry-later',
+        });
+        expect(wrapped.evidence).toEqual({
+            port: 9333,
+            reason: 'fetch failed',
+            profileLock: { path: lockPath, pid: process.pid, alive: true, stale: false },
+        });
+    });
+
+    it('finds a refused connection in the cause chain and reports a dead lock owner', () => {
+        const pid = 2147483647;
+        writeFileSync(lockPath, JSON.stringify({ pid }));
+        const cause = new Error('probe failed', { cause: { code: 'ECONNREFUSED' } });
+        const wrapped = wrapError(new Error('connection failed', { cause }));
+        expect(wrapped).toMatchObject({
+            errorCode: 'cdp.unreachable',
+            stage: 'connect',
+            mutationAllowed: false,
+            retryHint: 'restart-chrome',
+            evidence: {
+                port: 9333,
+                reason: 'ECONNREFUSED',
+                profileLock: { path: lockPath, pid, alive: false, stale: true },
+            },
+        });
+    });
+
+    it.each([
+        ['connect ECONNREFUSED 127.0.0.1:9222', 'ECONNREFUSED'],
+        ['browser.newBrowserCDPSession: Target page, context or browser has been closed', 'browser-closed'],
+        ['Browser has been closed', 'browser-closed'],
+        ['Protocol error: Target closed', 'browser-closed'],
+        ['Browser has been disconnected', 'browser-closed'],
+        ['Protocol error: Session closed.', 'browser-closed'],
+    ])('reports %s on the default port without inferring a stale lock', (message, reason) => {
+        vi.stubEnv('CDP_PORT', undefined);
+        expect(wrapError(new Error(message))).toMatchObject({
+            errorCode: 'cdp.unreachable',
+            stage: 'connect',
+            mutationAllowed: false,
+            retryHint: 'restart-chrome',
+            evidence: {
+                port: 9222,
+                reason,
+                profileLock: { path: lockPath, pid: null, alive: null, stale: null },
+            },
+        });
+    });
+
+    it.each(['{', '{"pid":-1}', '{"pid":4294967296}'])('tolerates invalid profile.lock data (%s)', data => {
+        writeFileSync(lockPath, data);
+        expect(wrapError(new TypeError('fetch failed'))).toMatchObject({
+            retryHint: 'restart-chrome',
+            evidence: { profileLock: { pid: null, alive: null, stale: null } },
+        });
+    });
+
+    it('keeps isPageDeathError working across wrapError cause chains', () => {
+        expect(isPageDeathError(wrapError(new Error('Target closed')))).toBe(true);
+        expect(isPageDeathError(wrapError(new Error('Target page, context or browser has been closed')))).toBe(true);
+        expect(isPageDeathError(wrapError(new Error('connect ECONNREFUSED 127.0.0.1:9222')))).toBe(false);
+    });
+
+    it('does not misclassify DNS, TLS, prose fetch, or remote ECONNREFUSED as cdp.unreachable', () => {
+        const dnsErr = new TypeError('fetch failed', {
+            cause: Object.assign(new Error('getaddrinfo ENOTFOUND chatgpt.com'), { code: 'ENOTFOUND', hostname: 'chatgpt.com' }),
+        });
+        expect(wrapError(dnsErr).errorCode).toBe('internal.unhandled');
+
+        const tlsErr = new TypeError('fetch failed', {
+            cause: Object.assign(new Error('certificate has expired'), { code: 'CERT_HAS_EXPIRED' }),
+        });
+        expect(wrapError(tlsErr).errorCode).toBe('internal.unhandled');
+
+        expect(wrapError(new Error('artifact download fetch failed: HTTP 502')).errorCode).toBe('internal.unhandled');
+        expect(wrapError(new Error('connect ECONNREFUSED 203.0.113.10:443')).errorCode).toBe('internal.unhandled');
+
+        const remoteCause = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED', address: '203.0.113.10', port: 443 });
+        expect(wrapError(new TypeError('fetch failed', { cause: remoteCause })).errorCode).toBe('internal.unhandled');
+    });
+
+    it('classifies AggregateError loopback ECONNREFUSED and respects explicit port + invalid CDP_PORT fallback', () => {
+        const agg = new AggregateError([
+            Object.assign(new Error('connect ECONNREFUSED ::1:9333'), { code: 'ECONNREFUSED', address: '::1', port: 9333 }),
+            Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:9333'), { code: 'ECONNREFUSED', address: '127.0.0.1', port: 9333 }),
+        ], '');
+        const wrapped = wrapError(new TypeError('fetch failed', { cause: agg }), { vendor: 'chatgpt', stage: 'poll' }, { port: 9444 });
+        expect(wrapped).toMatchObject({
+            errorCode: 'cdp.unreachable',
+            stage: 'connect',
+            vendor: 'chatgpt',
+            evidence: { port: 9444, reason: 'ECONNREFUSED' },
+        });
+
+        vi.stubEnv('CDP_PORT', 'not-a-port');
+        expect(wrapError(new TypeError('fetch failed')).evidence).toMatchObject({ port: 9222 });
+    });
+
+    it('preserves explicit error codes and terminates on unrelated cyclic causes', () => {
+        const err = new Error('provider timed out');
+        err.cause = err;
+        expect(wrapError(err)).toMatchObject({ errorCode: 'internal.unhandled', evidence: null });
+        const typed = { errorCode: 'provider.poll-timeout', message: 'Target closed' };
+        expect(wrapError(typed).errorCode).toBe(typed.errorCode);
     });
 });
 

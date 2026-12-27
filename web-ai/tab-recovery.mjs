@@ -283,14 +283,21 @@ export async function reconcileSessionTabs(port) {
  * @returns {boolean}
  */
 export function isPageDeathError(err) {
-    const e = /** @type {{ message?: unknown }} */ (err);
-    const msg = String(e?.message || err || '').toLowerCase();
-    return (
-        msg.includes('target closed') ||
-        msg.includes('page closed') ||
-        msg.includes('browser has been closed') ||
-        msg.includes('crash')
-    );
+    const seen = new Set();
+    let current = err;
+    while (current != null && !seen.has(current)) {
+        seen.add(current);
+        const e = /** @type {{ message?: unknown, cause?: unknown }} */ (current);
+        const msg = String(e?.message || current || '').toLowerCase();
+        if (
+            msg.includes('target closed') ||
+            msg.includes('page closed') ||
+            msg.includes('browser has been closed') ||
+            msg.includes('crash')
+        ) return true;
+        current = e?.cause;
+    }
+    return false;
 }
 
 /**
