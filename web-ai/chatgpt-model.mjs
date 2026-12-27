@@ -5,6 +5,7 @@ import { WebAiError } from './errors.mjs';
 /** @typedef {import('playwright-core').Locator} Locator */
 /** @typedef {'instant'|'thinking'|'pro'} ModelChoice */
 /** @typedef {'medium'|'high'|'xhigh'} EffortChoice */
+/** @typedef {{ choice: ModelChoice, label: string, powerIndex?: number|null }} CheckedModelEvidence */
 /** @typedef {'chat'|'work'} ChatGptSurface */
 /** @typedef {'gpt-5.6-sol'|'gpt-5.5'|'o3'} FamilyChoice */
 /** @typedef {{ label: string, retirementWarning?: string }} FamilyOptionConfig */
@@ -294,14 +295,26 @@ const PRO_UNENFORCED_LEGACY_EFFORTS = new Set([
 
 export const CHATGPT_SURFACE_RADIO_SELECTOR = 'button[role="radio"]';
 export const CHATGPT_CHAT_PICKER_TRIGGER_SELECTOR = 'button[aria-haspopup="menu"]';
-const CHATGPT_POWER_PICKER_ROOT_SELECTOR =
-    '[role="menu"][data-state="open"]:has([role="menuitem"][aria-label="Power"])';
+const CHATGPT_POWER_SIMPLE_VIEW_SELECTOR = '[data-testid="composer-model-picker-slider-simple-view"]';
+const CHATGPT_POWER_ANCHORS = [
+    ...['Power', '성능', '性能'].map(label => `[role="menuitem"][aria-label="${label}"]`),
+    '[role="menuitem"][aria-keyshortcuts="ArrowLeft ArrowRight"]',
+];
+// A nested slider identifies the control only inside an anchored picker.
+const CHATGPT_POWER_CONTROL_SELECTOR = [
+    ...CHATGPT_POWER_ANCHORS,
+    '[role="menuitem"]:has([role="slider"])',
+].join(', ');
+const CHATGPT_POWER_PICKER_ROOT_SELECTOR = [
+    ...CHATGPT_POWER_ANCHORS,
+    CHATGPT_POWER_SIMPLE_VIEW_SELECTOR,
+].map(anchor => `[role="menu"][data-state="open"]:has(${anchor})`).join(', ');
 export const CHATGPT_OPEN_PICKER_CONTENT_SELECTOR = [
     '[role="menu"][data-state="open"] [data-testid="composer-intelligence-picker-content"]',
     CHATGPT_POWER_PICKER_ROOT_SELECTOR,
 ].join(', ');
 export const CHATGPT_WORK_PICKER_MARKER_SELECTOR = [
-    '[data-testid="composer-model-picker-slider-simple-view"]',
+    CHATGPT_POWER_SIMPLE_VIEW_SELECTOR,
     '[data-testid="composer-model-picker-slider-advanced-view"]',
 ].join(', ');
 
@@ -368,12 +381,6 @@ export function isChatGptEffortSupported(model, effort) {
  * @property {BrowserModelSelectionEvidence} modelSelection
  */
 
-/**
- * @param {Page} page
- * @param {unknown} model
- * @param {SelectModelOptions} [options]
- * @returns {Promise<SelectModelResult | null>}
- */
 const MODEL_PILL_SETTLE_MS = 8_000;
 const MODEL_SELECT_MAX_ATTEMPTS = 3;
 
@@ -382,10 +389,10 @@ const MODEL_SELECT_MAX_ATTEMPTS = 3;
  * the picker pill 1-4s after the page is interactive (later on a cold profile),
  * so a single read can miss it. Re-reads until evidence has a resolved choice
  * or the deadline elapses; never throws. (Mirrors Oracle #271 / 0.15.1.)
- * @param {any} page
- * @param {string|null} requested
+ * @param {Page} page
+ * @param {ModelChoice|null} requested
  * @param {number} [deadlineMs]
- * @returns {Promise<any>}
+ * @returns {Promise<CheckedModelEvidence|null>}
  */
 async function waitForModelPillEvidence(page, requested, deadlineMs = MODEL_PILL_SETTLE_MS) {
     const deadline = Date.now() + deadlineMs;
@@ -399,6 +406,12 @@ async function waitForModelPillEvidence(page, requested, deadlineMs = MODEL_PILL
     return evidence;
 }
 
+/**
+ * @param {Page} page
+ * @param {unknown} model
+ * @param {SelectModelOptions} [options]
+ * @returns {Promise<SelectModelResult | null>}
+ */
 export async function selectChatGptModel(page, model, options = {}) {
     const requestedFamily = normalizeChatGptFamilyChoice(options.family);
     if (options.family && !requestedFamily) {
@@ -525,20 +538,15 @@ export async function selectChatGptModel(page, model, options = {}) {
         const simplifiedSelected = currentEvidence?.label
             ? effortChoiceFromSimplifiedText(currentEvidence.label, /** @type {string} */ (targetModel), requestedEffort)
             : null;
-        // Power slider stops encode thinking effort (Medium/High/Extra High) in the
-        // visible tier label. If the shell already reports that stop, treat the
-        // effort as selected without requiring a detached Effort portal.
-        const powerSliderEffortLabel = String(currentEvidence?.label || '')
-            .split(/\r?\n/)[0]
-            .replace(/,\s*\d+\s+of\s+\d+\.?$/i, '')
-            .trim();
+        // A localized label can outlive the previous stop during a re-render.
+        // Only skip selection when the slider index, if present, agrees.
+        const powerSliderEffortLabel = stripPowerTierSuffix(currentEvidence?.label);
         const powerSliderEffort = targetModel === 'thinking'
-            ? (
-                effortChoiceFromSimplifiedText(powerSliderEffortLabel, 'thinking', requestedEffort)
-                || effortChoiceFromSimplifiedText(currentEvidence?.label || '', 'thinking', requestedEffort)
-            )
+            ? effortChoiceFromSimplifiedText(powerSliderEffortLabel, 'thinking', requestedEffort)
             : null;
-        if (simplifiedSelected === requestedEffort || powerSliderEffort === requestedEffort) {
+        const indexMatches = currentEvidence?.powerIndex == null
+            || currentEvidence.powerIndex === powerTierIndexForChoice('thinking', requestedEffort);
+        if (indexMatches && (simplifiedSelected === requestedEffort || powerSliderEffort === requestedEffort)) {
             selectedEffort = {
                 requested: requestedEffort,
                 selected: requestedEffort,
@@ -922,17 +930,25 @@ function chatGptComposerMenuRoot(page) {
 }
 
 /**
- * The current Chat picker is a Power shell whose Model and Effort rows open
- * sibling portal menus. Keep this predicate root-owned so a Work menu or an
- * unrelated page menu cannot satisfy the Chat mutation contract.
+ * @param {Page} page
+ * @returns {Locator}
+ */
+function chatGptPowerPickerRoot(page) {
+    return page.locator(CHATGPT_POWER_PICKER_ROOT_SELECTOR).last();
+}
+
+/**
+ * Newer Power pickers expose a slider without the Model and Effort submenu
+ * triggers. Keep both checks scoped to the same open menu as the control.
  * @param {Page} page
  * @returns {Promise<boolean>}
  */
 async function isChatGptPowerPickerOpen(page) {
-    const root = page.locator(CHATGPT_POWER_PICKER_ROOT_SELECTOR).last();
+    const root = chatGptPowerPickerRoot(page);
     if (!(await root.isVisible().catch(() => false))) return false;
-    const power = root.locator('[role="menuitem"][aria-label="Power"]').first();
+    const power = root.locator(CHATGPT_POWER_CONTROL_SELECTOR).first();
     if (!(await power.isVisible().catch(() => false))) return false;
+    if (await root.locator('[role="slider"]').count().catch(() => 0) > 0) return true;
     const triggers = await root.locator('[role="menuitem"][data-has-submenu]').all()
         .catch(() => /** @type {Locator[]} */ ([]));
     let hasModel = false;
@@ -954,7 +970,7 @@ async function isChatGptPowerPickerOpen(page) {
  */
 async function findPowerPickerSubmenuTrigger(page, heading) {
     if (!(await isChatGptPowerPickerOpen(page))) return null;
-    const root = page.locator(CHATGPT_POWER_PICKER_ROOT_SELECTOR).last();
+    const root = chatGptPowerPickerRoot(page);
     const triggers = await root.locator('[role="menuitem"][data-has-submenu]').all()
         .catch(() => /** @type {Locator[]} */ ([]));
     for (const trigger of triggers) {
@@ -1088,6 +1104,16 @@ const CHATGPT_POWER_STOP_EFFORT = Object.freeze({
 });
 
 /**
+ * The first line can include a localized position and keyboard hint after
+ * the tier, e.g. "Extra High, 4 of 5." or "매우 높음, 5개 중 4번째. …".
+ * @param {string|null|undefined} text
+ * @returns {string}
+ */
+function stripPowerTierSuffix(text) {
+    return String(text || '').split(/[\r\n]|[,，]\s*\p{Nd}/u, 1)[0].trim();
+}
+
+/**
  * Resolve the thinking effort actually shown by the Power shell.
  *
  * Label first (`"Extra High, 4 of 5."`), `aria-valuenow` as cross-check. Fails CLOSED:
@@ -1099,8 +1125,7 @@ const CHATGPT_POWER_STOP_EFFORT = Object.freeze({
  * @returns {EffortChoice|null}
  */
 export function effortChoiceFromPowerTierLabel(label, index) {
-    const firstLine = String(label || '').split(/\r?\n/)[0] || '';
-    const stripped = firstLine.replace(/,\s*\d+\s+of\s+\d+\.?$/i, '').trim();
+    const stripped = stripPowerTierSuffix(label);
     /** @type {EffortChoice|null} */
     let fromLabel = null;
     for (const effort of /** @type {EffortChoice[]} */ (['medium', 'high', 'xhigh'])) {
@@ -1122,9 +1147,7 @@ export function effortChoiceFromPowerTierLabel(label, index) {
  * @returns {ModelChoice|null}
  */
 function modelChoiceFromPowerSimpleText(text) {
-    const first = String(text || '').split(/\r?\n/)[0] || '';
-    // "High, 3 of 5." / "Pro, 5 of 5."
-    const label = first.replace(/,\s*\d+\s+of\s+\d+\.?$/i, '').trim();
+    const label = stripPowerTierSuffix(text);
     return modelChoiceFromPowerTierText(label) || modelChoiceFromText(label);
 }
 
@@ -1133,14 +1156,13 @@ function modelChoiceFromPowerSimpleText(text) {
  * @returns {Promise<{index:number|null, choice:ModelChoice|null, label:string|null}>}
  */
 async function readChatGptPowerSliderState(page) {
-    const simple = page.locator('[data-testid="composer-model-picker-slider-simple-view"]').first();
+    const root = chatGptPowerPickerRoot(page);
+    const simple = root.locator(CHATGPT_POWER_SIMPLE_VIEW_SELECTOR).first();
     const simpleText = typeof simple?.innerText === 'function'
         ? (await simple.innerText({ timeout: 500 }).catch(() => '')).trim()
         : '';
     const choiceFromSimple = modelChoiceFromPowerSimpleText(simpleText);
-    const slider = page.locator(
-        '[data-testid="composer-model-picker-slider-simple-view"] [role="slider"], [role="menu"][data-state="open"] [role="slider"]',
-    ).first();
+    const slider = root.locator('[role="slider"]').first();
     const nowStr = typeof slider?.getAttribute === 'function'
         ? await slider.getAttribute('aria-valuenow').catch(() => null)
         : null;
@@ -1191,7 +1213,7 @@ async function selectChatGptPowerTierBySlider(page, choice, options = {}) {
     const effort = options.effort || null;
     const usedFallbacks = options.usedFallbacks || [];
     const targetIndex = powerTierIndexForChoice(choice, effort);
-    const power = page.locator('[role="menuitem"][aria-label="Power"]').first();
+    const power = chatGptPowerPickerRoot(page).locator(CHATGPT_POWER_CONTROL_SELECTOR).first();
     if (!(await power.isVisible().catch(() => false))) return false;
     await power.focus({ timeout: 1_000 }).catch(() => undefined);
     await power.click({ timeout: 2_000 }).catch(() => undefined);
@@ -1368,6 +1390,7 @@ async function selectChatGptFamily(page, family) {
         .catch(() => /** @type {Locator[]} */ ([]));
     let option = null;
     for (const row of rows) {
+        if (!(await row.isVisible().catch(() => false))) continue;
         const text = (await row.innerText({ timeout: 500 }).catch(() => '')).trim();
         if (menuTextHasExactLine(text, expected)) {
             option = row;
@@ -1400,14 +1423,16 @@ async function findOpenFamilySubmenu(page, familyLabels) {
         if (!(await menu.isVisible().catch(() => false))) continue;
         const rows = await menu.locator('[role="menuitemradio"]').all()
             .catch(() => /** @type {Locator[]} */ ([]));
-        /** @type {string[]} */
-        const visibleTexts = [];
+        // A retired family may disappear. Duplicate rows still count only once.
+        /** @type {Set<string>} */
+        const seen = new Set();
         for (const row of rows) {
             if (!(await row.isVisible().catch(() => false))) continue;
             const text = (await row.innerText({ timeout: 500 }).catch(() => '')).trim();
-            visibleTexts.push(text);
+            const label = familyLabels.find(candidate => menuTextHasExactLine(text, candidate));
+            if (label) seen.add(label);
+            if (seen.size >= 2) return menu;
         }
-        if (familyLabels.every(label => visibleTexts.some(text => menuTextHasExactLine(text, label)))) return menu;
     }
     return null;
 }
@@ -1426,6 +1451,7 @@ async function readVisibleChatGptFamilyEvidence(page) {
             + '[role="menuitemradio"][data-state="checked"]',
         ).all().catch(() => /** @type {Locator[]} */ ([]));
         for (const row of checkedRows) {
+            if (!(await row.isVisible().catch(() => false))) continue;
             if (!(await hasConsistentCheckedState(row))) continue;
             const text = (await row.innerText({ timeout: 500 }).catch(() => '')).trim();
             const label = familyLabels.find(candidate => menuTextHasExactLine(text, candidate));
@@ -1806,14 +1832,18 @@ async function readCheckedModel(page, expectedModel = null) {
 /**
  * @param {Page} page
  * @param {ModelChoice | null} [expectedModel]
- * @returns {Promise<{ choice: ModelChoice, label: string } | null>}
+ * @returns {Promise<CheckedModelEvidence|null>}
  */
 async function readCheckedModelEvidence(page, expectedModel = null) {
     const powerPickerOpen = await isChatGptPowerPickerOpen(page);
     if (powerPickerOpen) {
         const sliderState = await readChatGptPowerSliderState(page);
         if (sliderState.choice) {
-            return { choice: sliderState.choice, label: sliderState.label || String(sliderState.choice) };
+            return {
+                choice: sliderState.choice,
+                label: sliderState.label || String(sliderState.choice),
+                powerIndex: sliderState.index,
+            };
         }
         const effortTrigger = await findPowerPickerSubmenuTrigger(page, 'Effort');
         if (effortTrigger) {
@@ -2122,6 +2152,7 @@ function simplifiedEffortLabels(model, effort) {
 /**
  * @param {string} text
  * @param {string} model
+ * @param {string|null} [preferredEffort]
  * @returns {EffortChoice | null}
  */
 function effortChoiceFromSimplifiedText(text, model, preferredEffort = null) {
